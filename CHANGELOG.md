@@ -26,6 +26,11 @@ Versions follow [Semantic Versioning](https://semver.org/).
   is kept but still loses its legacy fields, and `<log>.*.tmp` leftovers older than one day are deleted.
   A skipped purge is logged as a warning (`Retention <log>: skipped (busy|changed)`).
 
+### Fixed
+- A TSA reply with HTTP 200 but a PKIStatus other than granted (FreeTSA answered "Error during serial
+  number generation" on 2026-12-07) was stored as the proof's timestamp. It now counts as a failure and the
+  next TSA (DigiCert, then Sectigo) is tried.
+
 ### Removed
 - `POST /v1/track/event` (no caller left since the site beacons were removed).
 

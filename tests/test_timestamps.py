@@ -1,10 +1,16 @@
 """Tests for RFC 3161 Timestamp Authority module (mocked — no network)."""
 
-from unittest.mock import patch, MagicMock
+from unittest.mock import MagicMock, patch
 
 from trust_layer.timestamps import submit_hash, verify_tsr
 
-_FAKE_TSR = b"\x30\x82\x00\x01"
+# Minimal DER TimeStampResp with PKIStatus granted (0); the token is not parsed here.
+_FAKE_TSR = bytes.fromhex("30053003020100")
+# Real FreeTSA reply of 07/12/2026: PKIStatus rejection (2), "Error during serial number generation."
+_REJECTED_TSR = bytes.fromhex(
+    "3035303302010230280c264572726f7220647572696e672073657269616c206e756d6265722067656e65"
+    "726174696f6e2e030406000040"
+)
 _HASH = "a" * 64
 
 # ---------------------------------------------------------------------------
@@ -93,6 +99,41 @@ def test_submit_hash_openssl_missing():
     mock_post.assert_not_called()
 
 
+def test_submit_hash_rejected_reply_falls_through_to_next_tsa():
+    """HTTP 200 carrying PKIStatus rejection is a failure: try the next TSA."""
+    responses = [_resp(200, _REJECTED_TSR), _resp(200, _FAKE_TSR)]
+
+    with patch("trust_layer.timestamps.subprocess.run", return_value=_mock_openssl_ok()), \
+         patch("trust_layer.timestamps.httpx.post", side_effect=responses), \
+         patch("trust_layer.timestamps.Path.read_bytes", return_value=b"\x00" * 32), \
+         patch("trust_layer.timestamps.Path.unlink"):
+        result = submit_hash(_HASH)
+
+    assert result == (_FAKE_TSR, "digicert.com")
+
+
+def test_submit_hash_unparseable_reply_falls_through():
+    """HTTP 200 with a body that is not a TimeStampResp (HTML page, truncation) is a failure."""
+    with patch("trust_layer.timestamps.subprocess.run", return_value=_mock_openssl_ok()), \
+         patch("trust_layer.timestamps.httpx.post",
+               side_effect=[_resp(200, b"<html>busy</html>"), _resp(200, b"\x30\x82\x00\x01"),
+                            _resp(200, _REJECTED_TSR)]), \
+         patch("trust_layer.timestamps.Path.read_bytes", return_value=b"\x00" * 32), \
+         patch("trust_layer.timestamps.Path.unlink"):
+        result = submit_hash(_HASH)
+
+    assert result is None
+
+
+def test_pki_status_reads_granted_with_mods_and_long_lengths():
+    from trust_layer.timestamps import _pki_status
+
+    assert _pki_status(_FAKE_TSR) == 0
+    assert _pki_status(_REJECTED_TSR) == 2
+    assert _pki_status(bytes.fromhex("30820006308103020101")) == 1
+    assert _pki_status(b"") is None
+
+
 def test_submit_hash_network_error_falls_through():
     """Network error on primary → tries secondary and tertiary, all fail → None."""
     import httpx as httpx_mod
@@ -173,8 +214,8 @@ def test_non_platform_plan_uses_freetsa_first():
     for plan in ("pro", "enterprise", "free", ""):
         attempted_urls = []
 
-        def _capture(hash_hex, tsa_url):
-            attempted_urls.append(tsa_url)
+        def _capture(hash_hex, tsa_url, urls=attempted_urls):
+            urls.append(tsa_url)
             return _FAKE_TSR
 
         with patch("trust_layer.timestamps._submit_hash_once", side_effect=_capture):
