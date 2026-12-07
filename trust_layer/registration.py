@@ -22,6 +22,7 @@ from datetime import UTC, datetime
 
 from . import free_tier_guard as guard
 from .free_tier_guard import hash_identifier
+from .retention import locked_append
 from .keys import get_or_create_free_key
 
 logger = logging.getLogger("trust_layer.registration")
@@ -219,14 +220,13 @@ def log_funnel(event: str, ip: str, email: str, meta: dict, conversion: bool = F
         "event": event,
         "scan_id": meta.get("scan_id", ""),
         "source": meta.get("source", ""),
-        "client_ip_hash": hashlib.sha256(ip.encode()).hexdigest()[:12],
+        "client_ip_hash": hash_identifier(ip)[:32],
         "email_hash": hash_identifier(email)[:32],
     }
     if conversion:
         record["plan"] = "free"
         record.update({k: meta.get(k, "") for k in ("utm_source", "utm_medium", "utm_campaign", "referrer")})
     try:
-        with open(path, "a") as f:
-            f.write(json.dumps(record) + "\n")
+        locked_append(path, json.dumps(record) + "\n")
     except OSError:
         pass

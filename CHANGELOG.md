@@ -8,6 +8,19 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+- IP fingerprints in the signup, checkout, funnel and MCP-ping event logs are now salted
+  (`client_ip_hash`, 32 characters; empty when `TL_METRICS_SALT` is not set) instead of an unsalted
+  `sha256(ip)[:12]`, which a dictionary of IPv4 addresses could reverse.
+
+### Added
+- 12-month retention for the conversion, funnel, proof-access and MCP-scan-ping logs
+  (`trust_layer/retention.py`): a daily job drops lines older than 365 days and erases legacy
+  12-character `client_ip_hash` and `ip_hash` fields (MCP scan pings now use a 32-character salted hash). The rewrite is atomic and shares a lock with every writer.
+
+### Removed
+- `POST /v1/track/event` (no caller left since the site beacons were removed).
+
 ## [1.14.0] — 2026-11-13
 
 ### Changed (breaking)
