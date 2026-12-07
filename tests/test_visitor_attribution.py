@@ -98,6 +98,7 @@ class TestIsExternalGuardForcesTestMode:
 
     def test_setup_internal_ip_forces_test_mode(self, client, monkeypatch):
         from unittest.mock import MagicMock, patch
+
         import trust_layer.app as app_mod
         monkeypatch.setattr(app_mod, "STRIPE_TEST_KEY", "sk_test_fake")
         monkeypatch.setattr(app_mod, "STRIPE_PRO_PRICE_ID_TEST", "price_test_pro")
@@ -125,6 +126,7 @@ class TestIsExternalGuardForcesTestMode:
         """Bot-like UAs (python-requests, curl) should NOT be forced to test mode —
         real SDK users would be silently blocked from paying. Rate-limiting protects against abuse."""
         from unittest.mock import MagicMock, patch
+
         import trust_layer.app as app_mod
         monkeypatch.setattr(app_mod, "STRIPE_TEST_KEY", "sk_test_fake")
         monkeypatch.setattr(app_mod, "STRIPE_LIVE_KEY", "sk_live_fake")
@@ -153,6 +155,7 @@ class TestIsExternalGuardForcesTestMode:
     def test_trial_bot_ua_keeps_live_mode(self, client, monkeypatch):
         """Same bot-UA live-mode behavior must hold for /v1/keys/trial."""
         from unittest.mock import MagicMock, patch
+
         import trust_layer.app as app_mod
         monkeypatch.setattr(app_mod, "STRIPE_TEST_KEY", "sk_test_fake")
         monkeypatch.setattr(app_mod, "STRIPE_LIVE_KEY", "sk_live_fake")

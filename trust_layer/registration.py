@@ -12,6 +12,7 @@ Everything fails closed: no Redis or no TL_METRICS_SALT means 503, before any ma
 or key. Only a salted hash of the address and never the token reach the logs.
 """
 
+import contextlib
 import hashlib
 import json
 import logging
@@ -22,8 +23,8 @@ from datetime import UTC, datetime
 
 from . import free_tier_guard as guard
 from .free_tier_guard import hash_identifier
-from .retention import locked_append
 from .keys import get_or_create_free_key
+from .retention import locked_append
 
 logger = logging.getLogger("trust_layer.registration")
 
@@ -226,7 +227,5 @@ def log_funnel(event: str, ip: str, email: str, meta: dict, conversion: bool = F
     if conversion:
         record["plan"] = "free"
         record.update({k: meta.get(k, "") for k in ("utm_source", "utm_medium", "utm_campaign", "referrer")})
-    try:
+    with contextlib.suppress(OSError):
         locked_append(path, json.dumps(record) + "\n")
-    except OSError:
-        pass

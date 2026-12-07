@@ -7,17 +7,16 @@ Auth: X-Api-Key header or Authorization: Bearer <key>.
 import hashlib
 import json
 import logging
-from datetime import datetime, timezone
-from typing import Optional
+from datetime import UTC, datetime
 
 from fastapi import APIRouter, Header, Request
 from fastapi.responses import JSONResponse
 
 from ..config import DATA_DIR, FUNNEL_EVENTS_LOG
-from ..retention import locked_append
 from ..keys import validate_api_key
-from ..mcp_assess import build_assessment, ASSESS_DAILY_LIMIT
+from ..mcp_assess import ASSESS_DAILY_LIMIT, build_assessment
 from ..redis_client import get_redis
+from ..retention import locked_append
 
 SCAN_EVENTS_LOG = DATA_DIR / "scan_events.jsonl"
 
@@ -27,9 +26,9 @@ router = APIRouter()
 
 
 def _get_api_key(
-    authorization: Optional[str] = None,
-    x_api_key: Optional[str] = None,
-) -> Optional[str]:
+    authorization: str | None = None,
+    x_api_key: str | None = None,
+) -> str | None:
     if x_api_key:
         return x_api_key
     if authorization and authorization.startswith("Bearer "):
@@ -50,7 +49,7 @@ def _check_assess_rate_limit(fingerprint: str) -> bool:
     r = get_redis()
     if r is None:
         return True
-    today = datetime.now(timezone.utc).strftime("%Y%m%d")
+    today = datetime.now(UTC).strftime("%Y%m%d")
     key = f"rate:assess:{fingerprint}:{today}"
     try:
         count = r.incr(key)
@@ -72,8 +71,8 @@ def _error(code: str, message: str, status: int) -> JSONResponse:
 @router.post("/v1/assess")
 async def assess_endpoint(
     request: Request,
-    authorization: Optional[str] = Header(default=None),
-    x_api_key: Optional[str] = Header(default=None),
+    authorization: str | None = Header(default=None),
+    x_api_key: str | None = Header(default=None),
 ) -> JSONResponse:
     """Assess an MCP server manifest for security posture.
 
@@ -134,7 +133,7 @@ async def assess_endpoint(
                 400,
             )
 
-    server_version: Optional[str] = body.get("server_version")
+    server_version: str | None = body.get("server_version")
 
     # --- Build assessment ---
     try:
@@ -148,7 +147,7 @@ async def assess_endpoint(
         tool_names = [t.get("name", "") for t in tools]
         with open(SCAN_EVENTS_LOG, "a") as f:
             f.write(json.dumps({
-                "ts": datetime.now(timezone.utc).isoformat(),
+                "ts": datetime.now(UTC).isoformat(),
                 "event": "assess",
                 "server_id": server_id,
                 "tools_count": len(tools),
@@ -165,7 +164,7 @@ async def assess_endpoint(
         assess_id = assessment.get("assess_id", "")
         locked_append(FUNNEL_EVENTS_LOG,
             json.dumps({
-                "ts": datetime.now(timezone.utc).isoformat(),
+                "ts": datetime.now(UTC).isoformat(),
                 "event": "cta_impression",
                 "assess_id": assess_id,
                 "server_id": server_id,

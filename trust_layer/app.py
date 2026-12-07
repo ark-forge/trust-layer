@@ -1,6 +1,7 @@
 """FastAPI app — all routes for the Trust Layer."""
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
@@ -260,7 +261,6 @@ from .email_notify import (  # noqa: E402
     send_welcome_email_pro,
 )
 from .free_tier_guard import hash_identifier, paid_plans_enabled, writes_paused  # noqa: E402
-from .retention import locked_append, locked_open_append, prune_event_logs  # noqa: E402
 from .keys import (  # noqa: E402
     create_api_key,
     create_trial_key,
@@ -299,6 +299,7 @@ from .proxy import (  # noqa: E402
 from .rate_limit import get_usage  # noqa: E402
 from .redis_client import get_redis  # noqa: E402
 from .reputation import get_public_reputation, get_reputation  # noqa: E402
+from .retention import locked_append, locked_open_append, prune_event_logs  # noqa: E402
 from .templates import render_proof_page  # noqa: E402
 from .timestamps import submit_hash  # noqa: E402
 
@@ -1908,10 +1909,8 @@ def _log_funnel_event(event: str, client_ip: str, referer: str, user_agent: str,
     }
     if extra:
         record.update(extra)
-    try:
+    with contextlib.suppress(OSError):
         locked_append(CONVERSION_EVENTS_LOG, json.dumps(record) + "\n")
-    except OSError:
-        pass
 
 
 _PENDING_RESPONSE = {
