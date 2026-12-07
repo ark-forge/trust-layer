@@ -11,16 +11,49 @@ Defaults to bundled FreeTSA certs when not set.
 import logging
 import subprocess
 import tempfile
-import time
 from pathlib import Path
-from typing import Optional, Tuple
 
 import httpx
 
 logger = logging.getLogger("trust_layer.timestamps")
 
 
-def _submit_hash_once(hash_hex: str, tsa_url: str) -> Optional[bytes]:
+_GRANTED = (0, 1)  # PKIStatus granted, grantedWithMods (RFC 3161 §2.4.2)
+
+
+def _pki_status(tsr: bytes) -> int | None:
+    """PKIStatus of a DER TimeStampResp, None if the bytes are not one.
+
+    TimeStampResp ::= SEQUENCE { status PKIStatusInfo, timeStampToken OPTIONAL }
+    PKIStatusInfo ::= SEQUENCE { status PKIStatus (INTEGER), ... }
+    """
+    def header(i: int) -> tuple[int, int, int]:
+        tag, length = tsr[i], tsr[i + 1]
+        i += 2
+        if length & 0x80:
+            n = length & 0x7F
+            if not 1 <= n <= 4 or i + n > len(tsr):
+                raise ValueError("bad length")
+            length = int.from_bytes(tsr[i:i + n], "big")
+            i += n
+        return tag, length, i
+
+    try:
+        tag, _, i = header(0)
+        if tag != 0x30:
+            return None
+        tag, _, i = header(i)
+        if tag != 0x30:
+            return None
+        tag, length, i = header(i)
+        if tag != 0x02 or not 1 <= length <= 4 or i + length > len(tsr):
+            return None
+        return int.from_bytes(tsr[i:i + length], "big", signed=True)
+    except (IndexError, ValueError):
+        return None
+
+
+def _submit_hash_once(hash_hex: str, tsa_url: str) -> bytes | None:
     """Single attempt to submit a hash to the given TSA URL. Returns .tsr bytes or None."""
     data_path = None
     try:
@@ -48,6 +81,12 @@ def _submit_hash_once(hash_hex: str, tsa_url: str) -> Optional[bytes]:
             logger.warning("TSA %s returned HTTP %d", tsa_url, resp.status_code)
             return None
 
+        status = _pki_status(resp.content)
+        if status not in _GRANTED:
+            # A TSA can answer HTTP 200 with a rejection (FreeTSA, 07/12/2026): not a timestamp.
+            logger.warning("TSA %s refused the request (PKIStatus %s)", tsa_url, status)
+            return None
+
         return resp.content
 
     except FileNotFoundError:
@@ -72,7 +111,7 @@ def _submit_hash_once(hash_hex: str, tsa_url: str) -> Optional[bytes]:
                     pass
 
 
-def submit_hash(hash_hex: str, plan: str = "") -> Optional[Tuple[bytes, str]]:
+def submit_hash(hash_hex: str, plan: str = "") -> tuple[bytes, str] | None:
     """Try each TSA server in order. Returns (tsr_bytes, provider) on first success, None if all fail.
 
     Pool order: FreeTSA → DigiCert → Sectigo (all free, WebTrust-certified for DigiCert/Sectigo).
@@ -112,8 +151,7 @@ def verify_tsr(tsr_bytes: bytes, hash_hex: str, provider: str = "") -> dict:
     Passing no provider keeps the historical behaviour (the configured/bundled certs),
     which is what TSA_CA_FILE/TSA_CERT_FILE overrides exist for (QTSP endpoints).
     """
-    from .config import (TSA_CA_FILE, TSA_CERT_FILE, TSA_SYSTEM_CA_FILE,
-                         TSA_BUNDLED_PROVIDERS, TSA_SYSTEM_CA_PROVIDERS)
+    from .config import TSA_BUNDLED_PROVIDERS, TSA_CA_FILE, TSA_CERT_FILE, TSA_SYSTEM_CA_FILE, TSA_SYSTEM_CA_PROVIDERS
 
     use_system_ca = False
     if provider:
