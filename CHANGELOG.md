@@ -6,7 +6,7 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ---
 
-## [Unreleased]
+## [1.15.0] — 2026-12-07
 
 ### Changed
 - IP fingerprints in the signup, checkout, funnel and MCP-ping event logs are now salted
