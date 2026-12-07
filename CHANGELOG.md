@@ -6,7 +6,28 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ---
 
-## [Unreleased]
+## [1.15.0] — 2026-12-07
+
+### Changed
+- IP fingerprints in the signup, checkout, funnel and MCP-ping event logs are now salted
+  (`client_ip_hash`, 32 characters; empty when `TL_METRICS_SALT` is not set) instead of an unsalted
+  `sha256(ip)[:12]`, which a dictionary of IPv4 addresses could reverse.
+
+### Added
+- 12-month retention for the conversion, funnel, proof-access and MCP-scan-ping logs
+  (`trust_layer/retention.py`): a daily job drops lines older than 365 days and erases legacy
+  clear-text identifiers from the lines it keeps: the raw `ip` field, 12-character `client_ip_hash` and `ip_hash`
+  fields, and `email_hash` values in the old `<first characters of the address>***` format (MCP scan pings now use a
+  32-character salted hash). The rewrite is atomic; it filters the file without the lock and holds the lock shared
+  with every writer only to copy the lines appended meanwhile and swap the file (nothing is rewritten when there is
+  nothing to erase). Purges of one log exclude each other with a non-blocking `<log>.purge.lock` (a second
+  one returns `skipped: busy`); before the swap the purge checks the log is still the same file and was not
+  truncated, otherwise it drops its temp file and returns `skipped: changed`. A line without a readable `ts`
+  is kept but still loses its legacy fields, and `<log>.*.tmp` leftovers older than one day are deleted.
+  A skipped purge is logged as a warning (`Retention <log>: skipped (busy|changed)`).
+
+### Removed
+- `POST /v1/track/event` (no caller left since the site beacons were removed).
 
 ## [1.14.0] — 2026-11-13
 

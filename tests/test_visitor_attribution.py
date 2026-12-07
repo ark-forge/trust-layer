@@ -1,4 +1,4 @@
-"""Tests for visitor attribution (is_external classification + /v1/track/event)."""
+"""Tests for visitor attribution (is_external classification; /v1/track/event is removed)."""
 
 import json
 
@@ -82,86 +82,15 @@ class TestClassifyVisitor:
         assert result["source_type"] == "internal"
 
 
-class TestTrackEvent:
-    def test_pricing_page_view_external(self, client, tmp_path):
-        resp = client.post(
-            "/v1/track/event",
-            json={"event": "pricing_page_view", "page_url": "/en/pricing.html"},
-            headers={
-                "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0",
-                "referer": "https://www.google.com/search?q=trust+layer",
-                "x-real-ip": "203.0.113.42",
-            },
-        )
-        assert resp.status_code == 200
-        assert resp.json()["received"] is True
-
-        events = _read_conversion_events(tmp_path)
-        pv = [e for e in events if e["event"] == "pricing_page_view"]
-        assert len(pv) == 1
-        assert pv[0]["is_external"] is True
-        assert pv[0]["source_type"] == "organic"
-        assert pv[0]["referer_domain"] == "www.google.com"
-
-    def test_pricing_page_view_internal(self, client, tmp_path):
+class TestTrackEventRemoved:
+    def test_track_event_route_is_gone_and_writes_nothing(self, client, tmp_path):
         resp = client.post(
             "/v1/track/event",
             json={"event": "pricing_page_view"},
-            headers={"x-real-ip": "90.105.196.22"},
+            headers={"x-real-ip": "203.0.113.42"},
         )
-        assert resp.status_code == 200
-        events = _read_conversion_events(tmp_path)
-        pv = [e for e in events if e["event"] == "pricing_page_view"]
-        assert len(pv) == 1
-        assert pv[0]["is_external"] is False
-        assert pv[0]["source_type"] == "internal"
-
-    def test_pricing_page_view_bot(self, client, tmp_path):
-        resp = client.post(
-            "/v1/track/event",
-            json={"event": "pricing_page_view"},
-            headers={"user-agent": "python-requests/2.31.0", "x-real-ip": "8.8.8.8"},
-        )
-        assert resp.status_code == 200
-        events = _read_conversion_events(tmp_path)
-        pv = [e for e in events if e["event"] == "pricing_page_view"]
-        assert len(pv) == 1
-        assert pv[0]["is_external"] is False
-        assert pv[0]["source_type"] == "bot"
-
-    def test_body_referrer_overrides_http_referer(self, client, tmp_path):
-        resp = client.post(
-            "/v1/track/event",
-            json={
-                "event": "pricing_page_view",
-                "page_url": "/en/pricing.html",
-                "referrer": "dev.to",
-            },
-            headers={
-                "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0",
-                "referer": "https://arkforge.tech/en/pricing.html",
-                "x-real-ip": "203.0.113.99",
-            },
-        )
-        assert resp.status_code == 200
-        assert resp.json()["received"] is True
-
-        events = _read_conversion_events(tmp_path)
-        pv = [e for e in events if e["event"] == "pricing_page_view"]
-        assert len(pv) == 1
-        assert pv[0]["is_external"] is True
-        assert pv[0]["source_type"] == "organic"
-        assert pv[0]["referer_domain"] == "dev.to"
-
-    def test_unknown_event_rejected(self, client):
-        resp = client.post("/v1/track/event", json={"event": "unknown_event"})
-        assert resp.status_code == 200
-        assert resp.json()["received"] is False
-
-    def test_invalid_json(self, client):
-        resp = client.post("/v1/track/event", content=b"not json", headers={"content-type": "application/json"})
-        assert resp.status_code == 200
-        assert resp.json()["received"] is False
+        assert resp.status_code in (404, 405)
+        assert _read_conversion_events(tmp_path) == []
 
 
 class TestIsExternalGuardForcesTestMode:
@@ -169,6 +98,7 @@ class TestIsExternalGuardForcesTestMode:
 
     def test_setup_internal_ip_forces_test_mode(self, client, monkeypatch):
         from unittest.mock import MagicMock, patch
+
         import trust_layer.app as app_mod
         monkeypatch.setattr(app_mod, "STRIPE_TEST_KEY", "sk_test_fake")
         monkeypatch.setattr(app_mod, "STRIPE_PRO_PRICE_ID_TEST", "price_test_pro")
@@ -196,6 +126,7 @@ class TestIsExternalGuardForcesTestMode:
         """Bot-like UAs (python-requests, curl) should NOT be forced to test mode —
         real SDK users would be silently blocked from paying. Rate-limiting protects against abuse."""
         from unittest.mock import MagicMock, patch
+
         import trust_layer.app as app_mod
         monkeypatch.setattr(app_mod, "STRIPE_TEST_KEY", "sk_test_fake")
         monkeypatch.setattr(app_mod, "STRIPE_LIVE_KEY", "sk_live_fake")
@@ -224,6 +155,7 @@ class TestIsExternalGuardForcesTestMode:
     def test_trial_bot_ua_keeps_live_mode(self, client, monkeypatch):
         """Same bot-UA live-mode behavior must hold for /v1/keys/trial."""
         from unittest.mock import MagicMock, patch
+
         import trust_layer.app as app_mod
         monkeypatch.setattr(app_mod, "STRIPE_TEST_KEY", "sk_test_fake")
         monkeypatch.setattr(app_mod, "STRIPE_LIVE_KEY", "sk_live_fake")

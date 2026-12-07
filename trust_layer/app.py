@@ -1,7 +1,7 @@
 """FastAPI app — all routes for the Trust Layer."""
 
 import asyncio
-import hashlib
+import contextlib
 import json
 import logging
 import os
@@ -94,7 +94,6 @@ _FAILOVER_BLOCKED_PATHS = {
     "/v1/assess",
     "/v1/compliance-report",
     "/v1/contact",
-    "/v1/track/event",
     "/create-checkout-session",
 }
 
@@ -300,6 +299,7 @@ from .proxy import (  # noqa: E402
 from .rate_limit import get_usage  # noqa: E402
 from .redis_client import get_redis  # noqa: E402
 from .reputation import get_public_reputation, get_reputation  # noqa: E402
+from .retention import locked_append, locked_open_append, prune_event_logs  # noqa: E402
 from .templates import render_proof_page  # noqa: E402
 from .timestamps import submit_hash  # noqa: E402
 
@@ -473,10 +473,10 @@ def _log_proof_access(proof_ids, ip: str, user_agent: str):
     # Never the raw IP in a log: salted hash, or nothing when no salt is configured.
     ip_id = _ip_id(ip)
     try:
-        with open(PROOF_ACCESS_LOG, "a") as f:
-            for proof_id in proof_ids:
-                f.write(json.dumps({"ts": ts, "proof_id": proof_id, "ip_hash": ip_id,
-                                    "ua": (user_agent or "")[:200]}) + "\n")
+        locked_append(PROOF_ACCESS_LOG, "".join(
+            json.dumps({"ts": ts, "proof_id": proof_id, "ip_hash": ip_id,
+                        "ua": (user_agent or "")[:200]}) + "\n"
+            for proof_id in proof_ids))
     except OSError as e:
         logger.debug("Proof access log write failed: %s", e)
 
@@ -657,6 +657,11 @@ async def _trial_maintenance_loop():
                             len(expired), ended)
         except Exception as _e:
             logger.warning("Trial maintenance loop error: %s", _e)
+        # Event-log retention (12 months); its own guard so a failure stops nothing else.
+        try:
+            await asyncio.get_running_loop().run_in_executor(None, prune_event_logs, datetime.now(UTC))
+        except Exception as _e:
+            logger.warning("Event log retention error: %s", type(_e).__name__)
 
 
 @asynccontextmanager
@@ -1300,7 +1305,7 @@ async def setup_key(request: Request):
             checkout_meta["referrer"] = referrer
         checkout_meta["is_external"] = str(visitor["is_external"]).lower()
         checkout_meta["source_type"] = visitor["source_type"]
-        checkout_meta["client_ip_hash"] = hashlib.sha256(client_ip.encode()).hexdigest()[:12]
+        checkout_meta["client_ip_hash"] = _ip_id(client_ip)
 
         if product == "scanner":
             success_page = f"https://arkforge.tech/{lang}/scanner-pro-success.html?session_id={{CHECKOUT_SESSION_ID}}"
@@ -1388,11 +1393,11 @@ async def trial_landing(request: Request):
             request.headers.get("x-real-ip")
             or (request.client.host if request.client else "unknown")
         )
-        with open(FUNNEL_EVENTS_LOG, "a") as _f:
-            _f.write(json.dumps({
+        locked_append(FUNNEL_EVENTS_LOG,
+            json.dumps({
                 "ts": datetime.now(UTC).isoformat(),
                 "event": "trial_page_visit",
-                "client_ip_hash": hashlib.sha256(client_ip.encode()).hexdigest()[:12],
+                "client_ip_hash": _ip_id(client_ip),
                 "referrer": (request.headers.get("referer") or "")[:200],
                 "utm_source": utm_source,
                 "utm_medium": utm_medium,
@@ -1898,17 +1903,14 @@ def _log_funnel_event(event: str, client_ip: str, referer: str, user_agent: str,
         "event": event,
         "is_external": vis["is_external"],
         "source_type": vis["source_type"],
-        "client_ip_hash": hashlib.sha256(client_ip.encode()).hexdigest()[:12],
+        "client_ip_hash": _ip_id(client_ip),
         "referer_domain": vis.get("referer_domain", ""),
         "user_agent_short": (user_agent or "")[:80],
     }
     if extra:
         record.update(extra)
-    try:
-        with open(CONVERSION_EVENTS_LOG, "a") as f:
-            f.write(json.dumps(record) + "\n")
-    except OSError:
-        pass
+    with contextlib.suppress(OSError):
+        locked_append(CONVERSION_EVENTS_LOG, json.dumps(record) + "\n")
 
 
 _PENDING_RESPONSE = {
@@ -1997,12 +1999,12 @@ async def register_form(request: Request, scan_id: str = ""):
             request.headers.get("x-real-ip")
             or (request.client.host if request.client else "unknown")
         )
-        with open(FUNNEL_EVENTS_LOG, "a") as _f:
-            _f.write(json.dumps({
+        locked_append(FUNNEL_EVENTS_LOG,
+            json.dumps({
                 "ts": datetime.now(UTC).isoformat(),
                 "event": "register_page_visit",
                 "scan_id": scan_id_safe,
-                "client_ip_hash": hashlib.sha256(client_ip.encode()).hexdigest()[:12],
+                "client_ip_hash": _ip_id(client_ip),
                 "referrer": (request.headers.get("referer") or "")[:200],
             }) + "\n")
     except Exception:
@@ -2153,7 +2155,7 @@ async def mcp_scan_ping(request: Request):
         return JSONResponse(status_code=400, content={"status": "invalid_json"})
 
     day_str = datetime.now(UTC).strftime("%Y-%m-%d")
-    ip_hash = hashlib.sha256(f"{client_ip}:{day_str}".encode()).hexdigest()[:12]
+    ip_hash = hash_identifier(f"{client_ip}:{day_str}")[:32]
 
     entry = {
         "ts": datetime.now(UTC).isoformat(),
@@ -2166,8 +2168,7 @@ async def mcp_scan_ping(request: Request):
         "ip_hash": ip_hash,
     }
     try:
-        with open(MCP_SCAN_PINGS_LOG, "a") as f:
-            f.write(json.dumps(entry) + "\n")
+        locked_append(MCP_SCAN_PINGS_LOG, json.dumps(entry) + "\n")
     except OSError:
         logger.warning("Failed to write MCP scan ping")
 
@@ -2706,7 +2707,7 @@ def _process_stripe_event(event_type: str, data: dict, is_test: bool, event_id: 
             _is_ext = metadata.get("is_external", "") == "true"
             _src_type = metadata.get("source_type", "unknown")
             try:
-                with open(CONVERSION_EVENTS_LOG, "a") as _cel:
+                with locked_open_append(CONVERSION_EVENTS_LOG) as _cel:
                     _cel.write(json.dumps({
                         "ts": datetime.now(UTC).isoformat(),
                         "event": "checkout_completed",
@@ -2825,7 +2826,7 @@ def _process_stripe_event(event_type: str, data: dict, is_test: bool, event_id: 
         elif _is_fake and customer_email:
             logger.info("Skipped abandoned email for test/fake address (%s): %s", _fake_reason, _email_hash(customer_email))
             try:
-                with open(CONVERSION_EVENTS_LOG, "a") as _cel:
+                with locked_open_append(CONVERSION_EVENTS_LOG) as _cel:
                     _cel.write(json.dumps({
                         "ts": datetime.now(UTC).isoformat(),
                         "event": "checkout_abandoned",
@@ -3150,55 +3151,6 @@ def _pricing_body() -> dict:
         },
         "contact": "contact@arkforge.fr",
     }
-
-
-# --- POST /v1/track/event ---
-
-_TRACK_RATE: dict[str, list[float]] = {}
-_TRACK_MAX_PER_HOUR = 30
-_ALLOWED_TRACK_EVENTS = frozenset({"pricing_page_view", "pricing_page_viewed", "pricing_pageview", "pricing_cta_click", "pricing_cta_clicked", "pricing_scroll", "pricing_time", "pricing_leave", "pricing_exit_intent", "js_error", "promise_rejection"})
-
-@app.post("/v1/track/event")
-async def track_event(request: Request):
-    """Lightweight client-side event tracking for funnel attribution."""
-    import time as _time
-
-    client_ip = (
-        request.headers.get("x-real-ip")
-        or (request.client.host if request.client else "unknown")
-    )
-    now_ts = _time.time()
-    ts_list = _TRACK_RATE.get(client_ip, [])
-    ts_list = [t for t in ts_list if t > now_ts - 3600]
-    if len(ts_list) >= _TRACK_MAX_PER_HOUR:
-        return {"received": True}
-    ts_list.append(now_ts)
-    _TRACK_RATE[client_ip] = ts_list
-
-    try:
-        body = await request.json()
-    except Exception:
-        return {"received": False, "error": "invalid_json"}
-
-    event = (body.get("event") or "").strip()
-    if event not in _ALLOWED_TRACK_EVENTS:
-        return {"received": False, "error": "unknown_event"}
-
-    body_referrer = (body.get("referrer") or "").strip()[:128]
-    if body_referrer and "://" not in body_referrer:
-        body_referrer = f"https://{body_referrer}"
-    referer = body_referrer or request.headers.get("referer", "")
-    user_agent = request.headers.get("user-agent", "")
-    utm_source = (body.get("utm_source") or "")[:64]
-    page_url = (body.get("page_url") or "")[:256]
-
-    event_data = body.get("data") or {}
-    event_data = {k: str(v)[:200] for k, v in list(event_data.items())[:10]} if isinstance(event_data, dict) else {}
-    _log_funnel_event(event, client_ip, referer, user_agent, extra={
-        "utm_source": utm_source,
-        "page_url": page_url, **event_data,
-    })
-    return {"received": True}
 
 
 # --- GET /v1/pubkey ---
