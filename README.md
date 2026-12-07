@@ -534,6 +534,9 @@ See **[ROADMAP.md](ROADMAP.md)** — current focus: third-party provider onboard
 
 [https://trust.arkforge.tech/v1/health](https://trust.arkforge.tech/v1/health)
 
+Event logs (conversion, funnel, proof access, MCP scan pings) are purged daily to 12 months by
+`trust_layer/retention.py`. Never rotate them with `copytruncate`: rotate by rename, taking `<log>.lock`.
+
 ## License
 
 MIT — see [LICENSE](LICENSE).

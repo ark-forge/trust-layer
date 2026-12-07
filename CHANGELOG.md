@@ -24,6 +24,7 @@ Versions follow [Semantic Versioning](https://semver.org/).
   one returns `skipped: busy`); before the swap the purge checks the log is still the same file and was not
   truncated, otherwise it drops its temp file and returns `skipped: changed`. A line without a readable `ts`
   is kept but still loses its legacy fields, and `<log>.*.tmp` leftovers older than one day are deleted.
+  A skipped purge is logged as a warning (`Retention <log>: skipped (busy|changed)`).
 
 ### Removed
 - `POST /v1/track/event` (no caller left since the site beacons were removed).
