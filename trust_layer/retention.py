@@ -24,6 +24,11 @@ checks that the log is still the file (device, inode) it read in pass 1 and has 
 shrunk below what pass 1 consumed; otherwise it drops its temp file and returns
 `"skipped": "changed"` (the next daily run retries). Leftover `<log>.*.tmp` files
 older than one day (a crashed purge) are deleted at the start of a purge.
+
+Rotation: these logs must never be rotated with `copytruncate` (a truncate then
+rewrite past what pass 1 consumed is not detected); rotate by rename (`create`)
+taking `<log>.lock`. Rotated copies (`<log>.1`, ...) are not purged. The `.lock`
+and `.purge.lock` files are never deleted: deleting a flock's file breaks exclusion.
 """
 
 import contextlib
@@ -303,6 +308,9 @@ def prune_event_logs(now: datetime | None = None) -> dict:
             result[name] = {"error": type(e).__name__}
             continue
         result[name] = stats
+        if "skipped" in stats:
+            logger.warning("Retention %s: skipped (%s)", name, stats["skipped"])
+            continue
         logger.info("Retention %s: %d lines removed, %d fields erased, %d unreadable kept",
                     name, stats["removed"], stats["fields_erased"], stats["unreadable"])
     return result

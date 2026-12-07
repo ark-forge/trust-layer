@@ -546,6 +546,36 @@ def test_purge_lock_is_released_after_the_purge(logs):
     assert "skipped" not in retention._prune_one(p, CUTOFF)
 
 
+def test_purge_lock_is_released_when_the_purge_raises(logs, monkeypatch):
+    p = logs["CONVERSION_EVENTS_LOG"]
+    p.write_text(_line(400, event="old"))
+
+    def boom(*args, **kwargs):
+        raise OSError("disk")
+
+    monkeypatch.setattr(retention, "_prune_unlocked", boom)
+    with pytest.raises(OSError):
+        retention._prune_one(p, CUTOFF)
+    monkeypatch.undo()
+    assert "skipped" not in retention._prune_one(p, CUTOFF)
+
+
+def test_skipped_purge_is_logged_as_skipped_not_as_counts(logs, monkeypatch, caplog):
+    logs["CONVERSION_EVENTS_LOG"].write_text(_line(400, event="old"))
+    real = retention._prune_one
+
+    def busy(path, cutoff, *args, **kwargs):
+        if path == logs["CONVERSION_EVENTS_LOG"]:
+            return {"removed": 0, "fields_erased": 0, "unreadable": 0, "skipped": "busy"}
+        return real(path, cutoff, *args, **kwargs)
+
+    monkeypatch.setattr(retention, "_prune_one", busy)
+    with caplog.at_level("INFO", logger="trust_layer.retention"):
+        retention.prune_event_logs(now=NOW)
+    assert "Retention conversion_events: skipped (busy)" in caplog.text
+    assert "Retention conversion_events: 0 lines removed" not in caplog.text
+
+
 def test_line_without_readable_ts_loses_its_legacy_fields_and_is_counted(logs):
     p = logs["FUNNEL_EVENTS_LOG"]
     p.write_text(json.dumps({"event": "x", "ip": "203.0.113.9", "email_hash": "abc***"}) + "\n")
