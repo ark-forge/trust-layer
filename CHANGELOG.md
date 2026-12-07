@@ -16,7 +16,11 @@ Versions follow [Semantic Versioning](https://semver.org/).
 ### Added
 - 12-month retention for the conversion, funnel, proof-access and MCP-scan-ping logs
   (`trust_layer/retention.py`): a daily job drops lines older than 365 days and erases legacy
-  12-character `client_ip_hash` and `ip_hash` fields (MCP scan pings now use a 32-character salted hash). The rewrite is atomic and shares a lock with every writer.
+  clear-text identifiers from the lines it keeps: the raw `ip` field, 12-character `client_ip_hash` and `ip_hash`
+  fields, and `email_hash` values in the old `<first characters of the address>***` format (MCP scan pings now use a
+  32-character salted hash). The rewrite is atomic; it filters the file without the lock and holds the lock shared
+  with every writer only to copy the lines appended meanwhile and swap the file (nothing is rewritten when there is
+  nothing to erase).
 
 ### Removed
 - `POST /v1/track/event` (no caller left since the site beacons were removed).

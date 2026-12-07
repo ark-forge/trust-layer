@@ -1,6 +1,9 @@
 """Event-log retention: 12-month purge, legacy IP fingerprints, locking, no unsalted IP hash."""
 
+import asyncio
 import json
+import os
+import stat
 import threading
 import time
 from datetime import UTC, datetime, timedelta
@@ -132,13 +135,11 @@ def test_append_waits_for_the_purge_lock(logs):
     assert len(_read(p)) == 2
 
 
-def test_lock_times_out_instead_of_waiting_forever(logs, monkeypatch):
+def test_lock_times_out_instead_of_waiting_forever(logs):
     p = logs["FUNNEL_EVENTS_LOG"]
     p.write_text("")
-    with retention._locked(p):
-        with pytest.raises(TimeoutError):
-            with retention._locked(p, timeout=0.2):
-                pass
+    with retention._locked(p), pytest.raises(TimeoutError), retention._locked(p, timeout=0.2):
+        pass
 
 
 def test_concurrent_appends_during_repeated_purges_are_not_lost(logs):
@@ -205,3 +206,259 @@ def test_legacy_12_char_ping_ip_hash_erased_and_32_char_kept(logs):
     a, b = (json.loads(x) for x in p.read_text().splitlines())
     assert "ip_hash" not in a and a["tool"] == "a"
     assert b["ip_hash"] == SALTED
+
+
+# --- legacy clear-text fields (point 1) ---
+
+
+def test_raw_ip_field_erased_and_salted_ip_hash_intact(logs):
+    p = logs["PROOF_ACCESS_LOG"]
+    p.write_text(_line(1, proof_id="x", ip="203.0.113.7", ip_hash=SALTED))
+    res = retention.prune_event_logs(NOW)
+    assert "203.0.113.7" not in p.read_text()
+    rec = json.loads(_read(p)[0])
+    assert "ip" not in rec and rec["ip_hash"] == SALTED and rec["proof_id"] == "x"
+    assert res["proof_access"]["fields_erased"] == 1
+
+
+def test_raw_ip_field_erased_whatever_its_length(logs):
+    p = logs["PROOF_ACCESS_LOG"]
+    p.write_text(_line(1, ip="2001:db8::1234:5678:9abc:def0") + _line(1, ip="x"))
+    retention.prune_event_logs(NOW)
+    assert all("ip" not in json.loads(x) for x in _read(p))
+    assert "2001:db8" not in p.read_text()
+
+
+def test_masked_email_prefix_erased_and_full_email_hash_kept(logs):
+    p = logs["CONVERSION_EVENTS_LOG"]
+    full = "0123456789abcdef" * 2
+    p.write_text(_line(1, event="a", email_hash="abc***") + _line(1, event="b", email_hash=full))
+    res = retention.prune_event_logs(NOW)
+    a, b = (json.loads(x) for x in _read(p))
+    assert "email_hash" not in a and a["event"] == "a"
+    assert b["email_hash"] == full
+    assert res["conversion_events"]["fields_erased"] == 1
+
+
+def test_legacy_fields_of_one_line_are_all_counted(logs):
+    p = logs["FUNNEL_EVENTS_LOG"]
+    p.write_text(_line(1, ip="198.51.100.1", client_ip_hash=LEGACY, email_hash="abc***"))
+    res = retention.prune_event_logs(NOW)
+    assert res["funnel_events"]["fields_erased"] == 3
+    assert list(json.loads(_read(p)[0])) == ["ts"]
+
+
+# --- short lock (point 2) ---
+
+
+def _big_log(path, n):
+    with open(path, "w") as f:
+        for i in range(n):
+            f.write(_line(400, event="old", i=i))
+
+
+def test_append_during_a_long_purge_is_not_blocked_and_is_kept(logs, monkeypatch):
+    """The purge is stalled half-way (deterministically); a writer must still get through fast."""
+    p = logs["CONVERSION_EVENTS_LOG"]
+    _big_log(p, 100_000)
+    midway, release = threading.Event(), threading.Event()
+    real = retention._rewrite_line
+    calls = []
+
+    def stalling(line, cutoff, stats):
+        calls.append(1)
+        if len(calls) == 50_000:
+            midway.set()
+            release.wait(1.5)  # a purge holding the lock here would block the writer this long
+        return real(line, cutoff, stats)
+
+    monkeypatch.setattr(retention, "_rewrite_line", stalling)
+    t = threading.Thread(target=retention.prune_event_logs, args=(NOW,))
+    t.start()
+    assert midway.wait(30)
+    t0 = time.monotonic()
+    retention.locked_append(p, _line(0, event="late"))
+    elapsed = time.monotonic() - t0
+    release.set()
+    t.join(60)
+    assert elapsed < 0.5
+    assert [json.loads(x)["event"] for x in _read(p)] == ["late"]
+
+
+def test_nothing_to_do_leaves_inode_and_mtime_untouched(logs):
+    p = logs["FUNNEL_EVENTS_LOG"]
+    p.write_text(_line(1, event="a") + _line(2, event="b", client_ip_hash=SALTED))
+    os.utime(p, ns=(1_600_000_000_000_000_000, 1_600_000_000_000_000_000))
+    before = p.stat()
+    res = retention.prune_event_logs(NOW)
+    after = p.stat()
+    assert (after.st_ino, after.st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
+    assert res["funnel_events"]["removed"] == 0
+    assert not list(p.parent.glob("*.tmp"))
+
+
+def test_nothing_to_do_never_takes_the_lock(logs):
+    p = logs["FUNNEL_EVENTS_LOG"]
+    p.write_text(_line(1, event="a"))
+    with retention._locked(p):
+        res = retention.prune_event_logs(NOW)  # would time out (30 s) if it took the lock
+    assert res["funnel_events"] == {"removed": 0, "fields_erased": 0, "unreadable": 0}
+
+
+# --- missing cases (point 3) ---
+
+
+def test_boundary_one_second_either_side_of_365_days(logs):
+    p = logs["CONVERSION_EVENTS_LOG"]
+    cut = NOW - timedelta(days=365)
+    p.write_text(
+        json.dumps({"ts": (cut - timedelta(seconds=1)).isoformat(), "event": "out"}) + "\n"
+        + json.dumps({"ts": (cut + timedelta(seconds=1)).isoformat(), "event": "in"}) + "\n"
+    )
+    retention.prune_event_logs(NOW)
+    assert [json.loads(x)["event"] for x in _read(p)] == ["in"]
+
+
+def test_empty_client_ip_hash_is_unchanged_and_not_counted(logs):
+    p = logs["FUNNEL_EVENTS_LOG"]
+    line = _line(1, event="a", client_ip_hash="")
+    p.write_text(line)
+    res = retention.prune_event_logs(NOW)
+    assert p.read_text() == line
+    assert res["funnel_events"]["fields_erased"] == 0
+
+
+def _wait_for_lock_then_count(log, call, count):
+    """Hold the log's lock, run `call` in a thread; 0 lines for 0.3 s, then `count` after release."""
+    done = threading.Event()
+
+    def runner():
+        call()
+        done.set()
+
+    with retention._locked(log):
+        t = threading.Thread(target=runner)
+        t.start()
+        time.sleep(0.3)
+        assert not done.is_set()
+        assert not log.exists() or log.read_text() == ""
+    t.join(5)
+    assert done.is_set()
+    assert len(_read(log)) == count
+
+
+def test_funnel_event_writer_waits_for_the_lock(logs, monkeypatch):
+    from trust_layer import app as app_mod
+
+    monkeypatch.setattr(app_mod, "CONVERSION_EVENTS_LOG", logs["CONVERSION_EVENTS_LOG"])
+    monkeypatch.setenv("TL_METRICS_SALT", "test-salt")
+    _wait_for_lock_then_count(
+        logs["CONVERSION_EVENTS_LOG"],
+        lambda: app_mod._log_funnel_event("checkout_initiated", "203.0.113.7", "", "ua"), 1)
+
+
+def test_proof_access_writer_waits_for_the_lock(logs, monkeypatch):
+    from trust_layer import app as app_mod
+
+    monkeypatch.setattr(app_mod, "PROOF_ACCESS_LOG", logs["PROOF_ACCESS_LOG"])
+    monkeypatch.setenv("TL_METRICS_SALT", "test-salt")
+    _wait_for_lock_then_count(
+        logs["PROOF_ACCESS_LOG"], lambda: app_mod._log_proof_access("prf_1", "203.0.113.7", "ua"), 1)
+
+
+def test_naive_ts_older_than_a_year_is_removed(logs):
+    p = logs["PROOF_ACCESS_LOG"]
+    p.write_text(json.dumps({"ts": "2025-01-01T00:00:00", "event": "old"}) + "\n" + _line(1, event="new"))
+    res = retention.prune_event_logs(NOW)
+    assert [json.loads(x)["event"] for x in _read(p)] == ["new"]
+    assert res["proof_access"]["removed"] == 1
+
+
+def _run_maintenance_loop(monkeypatch, prune):
+    from trust_layer import app as app_mod
+
+    sleeps = []
+
+    async def fake_sleep(_delay):
+        sleeps.append(1)
+        if len(sleeps) > 1:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(app_mod, "find_expiring_trial_keys", lambda **_: [])
+    monkeypatch.setattr(app_mod, "find_expired_trial_keys", lambda: [])
+    monkeypatch.setattr(app_mod, "prune_event_logs", prune)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(app_mod._trial_maintenance_loop())
+    return len(sleeps)
+
+
+def test_maintenance_loop_prunes_once_per_round(monkeypatch):
+    calls = []
+    sleeps = _run_maintenance_loop(monkeypatch, lambda now: calls.append(now))
+    assert len(calls) == 1 and sleeps == 2
+
+
+def test_maintenance_loop_survives_a_failing_prune(monkeypatch):
+    calls = []
+
+    def boom(now):
+        calls.append(now)
+        raise RuntimeError("disk full")
+
+    sleeps = _run_maintenance_loop(monkeypatch, boom)
+    assert len(calls) == 1 and sleeps == 2  # the loop went on to its next sleep
+
+
+def _post_ping(monkeypatch, log):
+    from fastapi.testclient import TestClient
+
+    from trust_layer import app as app_mod
+
+    monkeypatch.setattr(app_mod, "MCP_SCAN_PINGS_LOG", log)
+    monkeypatch.setattr(app_mod, "_MCP_PING_RATE", {})
+    r = TestClient(app_mod.app).post("/api/mcp-scan-ping", json={"tool": "t"})
+    assert r.status_code == 200
+    return json.loads(_read(log)[0])
+
+
+def test_mcp_ping_with_salt_writes_a_32_char_ip_hash(logs, monkeypatch):
+    monkeypatch.setenv("TL_METRICS_SALT", "test-salt")
+    assert len(_post_ping(monkeypatch, logs["MCP_SCAN_PINGS_LOG"])["ip_hash"]) == 32
+
+
+def test_mcp_ping_without_salt_writes_an_empty_ip_hash(logs, monkeypatch):
+    monkeypatch.delenv("TL_METRICS_SALT", raising=False)
+    assert _post_ping(monkeypatch, logs["MCP_SCAN_PINGS_LOG"])["ip_hash"] == ""
+
+
+def test_failed_replace_leaves_original_intact_and_no_temp(logs, monkeypatch):
+    p = logs["FUNNEL_EVENTS_LOG"]
+    original = _line(400, event="old") + _line(1, event="new")
+    p.write_text(original)
+
+    def boom(*_a, **_k):
+        raise OSError("replace failed")
+
+    monkeypatch.setattr(retention.os, "replace", boom)
+    res = retention.prune_event_logs(NOW)
+    assert "error" in res["funnel_events"]
+    assert p.read_text() == original
+    assert not list(p.parent.glob("*.tmp"))
+
+
+def test_file_mode_is_preserved(logs):
+    p = logs["FUNNEL_EVENTS_LOG"]
+    p.write_text(_line(400, event="old") + _line(1, event="new"))
+    p.chmod(0o640)
+    retention.prune_event_logs(NOW)
+    assert stat.S_IMODE(p.stat().st_mode) == 0o640
+    assert len(_read(p)) == 1
+
+
+def test_invalid_utf8_byte_does_not_block_the_purge(logs):
+    p = logs["FUNNEL_EVENTS_LOG"]
+    bad = b'{"ts": "' + (NOW - timedelta(days=1)).isoformat().encode() + b'", "event": "\xff"}\n'
+    p.write_bytes(_line(400, event="old").encode() + bad)
+    retention.prune_event_logs(NOW)
+    assert p.read_bytes() == bad
