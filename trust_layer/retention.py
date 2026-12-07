@@ -2,7 +2,7 @@
 
 Rules applied by the purge (declared once, as module constants below):
 - a line whose `ts` is older than 365 days is dropped (a naive `ts` counts as UTC);
-- a line with no readable `ts` is kept as is and counted as unreadable;
+- a line with no readable `ts` is kept and counted as unreadable (its legacy fields are still erased);
 - on every kept line, legacy clear-text fields are erased: the raw `ip` field (any
   string), a 12-character `client_ip_hash` / `ip_hash` (old unsalted digest; salted
   ones are 32 long), and an `email_hash` ending in `***` (old format: the first
@@ -16,10 +16,19 @@ on the new one. flock is per open file description, so it also excludes threads 
 one process. The purge filters the bulk of the file without the lock, then takes it
 only to copy the lines appended meanwhile and swap; with nothing to change it never
 takes it and never replaces the file.
+
+Purges of one log exclude each other with a separate, non-blocking
+`<log>.purge.lock`, held for the whole purge (a second purge returns
+`"skipped": "busy"` at once). Under the writer lock, before the swap, the purge also
+checks that the log is still the file (device, inode) it read in pass 1 and has not
+shrunk below what pass 1 consumed; otherwise it drops its temp file and returns
+`"skipped": "changed"` (the next daily run retries). Leftover `<log>.*.tmp` files
+older than one day (a crashed purge) are deleted at the start of a purge.
 """
 
 import contextlib
 import fcntl
+import glob
 import json
 import logging
 import os
@@ -40,6 +49,7 @@ LEGACY_RAW_FIELDS = ("ip",)  # raw address written by an old writer: erased when
 LEGACY_EMAIL_FIELD = "email_hash"  # old format "<3 chars of the e-mail>***": erased
 LEGACY_EMAIL_SUFFIX = "***"
 LOCK_TIMEOUT_SECONDS = 30.0
+STALE_TMP_SECONDS = 86400  # a purge temp file older than this is the leftover of a crash
 FILE_ENCODING = "utf-8"
 FILE_ERRORS = "surrogateescape"  # an invalid byte must not block the purge of a file
 
@@ -122,15 +132,14 @@ def _rewrite_line(line: str, cutoff: datetime, stats: dict) -> str | None:
         rec = json.loads(raw)
         ts = _parse_ts(rec.get("ts")) if isinstance(rec, dict) else None
     except (ValueError, RecursionError):
-        ts = None
-    if ts is None:
-        # Unreadable or no usable ts: keep as is, count it.
-        stats["unreadable"] += 1
-        return line if line.endswith("\n") else line + "\n"
-    if ts < cutoff:
+        rec, ts = None, None
+    if ts is not None and ts < cutoff:
         stats["removed"] += 1
         return None
-    erased = _erase_legacy_fields(rec)
+    # A line without a usable ts is kept and counted, but its legacy fields still go.
+    if ts is None:
+        stats["unreadable"] += 1
+    erased = _erase_legacy_fields(rec) if isinstance(rec, dict) else 0
     if erased:
         stats["fields_erased"] += erased
         return json.dumps(rec) + "\n"
@@ -169,12 +178,56 @@ def _fsync_dir(directory: Path) -> None:
         os.close(fd)
 
 
-def _prune_one(path: Path, cutoff: datetime) -> dict:
-    """Prune one log in two passes so the shared lock is held only for the short tail.
+@contextmanager
+def _purge_lock(path: Path):
+    """Non-blocking exclusive purge lock on `<log>.purge.lock`; yields False if taken."""
+    lock_path = Path(str(path) + ".purge.lock")
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
 
-    Pass 1 (no lock): filter the bytes present at the start into a temp file. If
-    nothing changed and nothing was appended since, drop the temp file and stop.
-    Pass 2 (lock): filter what writers appended meanwhile, fsync, swap, fsync the dir.
+
+def _remove_stale_tmp(path: Path) -> None:
+    """Delete `<log>.*.tmp` files older than STALE_TMP_SECONDS (crashed purges)."""
+    limit = time.time() - STALE_TMP_SECONDS
+    for tmp in path.parent.glob(glob.escape(path.name) + ".*.tmp"):
+        try:
+            if os.lstat(tmp).st_mtime < limit:
+                os.unlink(tmp)
+        except OSError:
+            continue
+
+
+def _prune_one(path: Path, cutoff: datetime, lock_timeout: float = LOCK_TIMEOUT_SECONDS) -> dict:
+    """Prune one log under the non-blocking purge lock; `"skipped": "busy"` if taken."""
+    stats = {"removed": 0, "fields_erased": 0, "unreadable": 0}
+    if not path.exists():
+        return stats
+    with _purge_lock(path) as got:
+        if not got:
+            return {**stats, "skipped": "busy"}
+        _remove_stale_tmp(path)
+        return _prune_unlocked(path, cutoff, lock_timeout)
+
+
+def _prune_unlocked(path: Path, cutoff: datetime, lock_timeout: float = LOCK_TIMEOUT_SECONDS) -> dict:
+    """Prune one log in two passes so the writer lock is held only for the short tail.
+
+    Caller holds the purge lock. Pass 1 (no lock): filter the bytes present at the
+    start into a temp file. If nothing changed and nothing was appended since, drop
+    the temp file and stop. Pass 2 (writer lock): check the log is still the same
+    file and not truncated, filter what writers appended meanwhile, fsync, swap,
+    fsync the dir.
     """
     stats = {"removed": 0, "fields_erased": 0, "unreadable": 0}
     try:
@@ -195,7 +248,25 @@ def _prune_one(path: Path, cutoff: datetime) -> dict:
                 with contextlib.suppress(OSError):
                     os.unlink(tmp_name)
                 return stats
-            with _locked(path):
+            with _locked(path, lock_timeout):
+                try:
+                    cur = os.stat(path)
+                except FileNotFoundError:
+                    cur = None
+                if (
+                    cur is None
+                    or (cur.st_dev, cur.st_ino) != (st.st_dev, st.st_ino)
+                    or cur.st_size < consumed
+                ):
+                    out.close()
+                    with contextlib.suppress(OSError):
+                        os.unlink(tmp_name)
+                    logger.warning(
+                        "Retention %s: log changed between passes, purge skipped "
+                        "(%d removed, %d fields erased, %d unreadable not applied)",
+                        path.name, stats["removed"], stats["fields_erased"], stats["unreadable"],
+                    )
+                    return {"removed": 0, "fields_erased": 0, "unreadable": 0, "skipped": "changed"}
                 src.seek(consumed)
                 _copy_filtered(src, out, cutoff, stats, None)
                 out.flush()

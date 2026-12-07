@@ -6,6 +6,7 @@ import os
 import stat
 import threading
 import time
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -283,6 +284,8 @@ def test_append_during_a_long_purge_is_not_blocked_and_is_kept(logs, monkeypatch
     t.join(60)
     assert elapsed < 0.5
     assert [json.loads(x)["event"] for x in _read(p)] == ["late"]
+    # pass 1 saw the 100 000 lines, pass 2 only the one appended meanwhile
+    assert len(calls) == 100_001
 
 
 def test_nothing_to_do_leaves_inode_and_mtime_untouched(logs):
@@ -301,8 +304,9 @@ def test_nothing_to_do_never_takes_the_lock(logs):
     p = logs["FUNNEL_EVENTS_LOG"]
     p.write_text(_line(1, event="a"))
     with retention._locked(p):
-        res = retention.prune_event_logs(NOW)  # would time out (30 s) if it took the lock
-    assert res["funnel_events"] == {"removed": 0, "fields_erased": 0, "unreadable": 0}
+        # would raise TimeoutError after 0.2 s if it took the lock
+        res = retention._prune_one(p, NOW - timedelta(days=365), lock_timeout=0.2)
+    assert res == {"removed": 0, "fields_erased": 0, "unreadable": 0}
 
 
 # --- missing cases (point 3) ---
@@ -462,3 +466,210 @@ def test_invalid_utf8_byte_does_not_block_the_purge(logs):
     p.write_bytes(_line(400, event="old").encode() + bad)
     retention.prune_event_logs(NOW)
     assert p.read_bytes() == bad
+
+
+# --- second correction: concurrent purge, changed file, partial lines ---
+
+CUTOFF = NOW - timedelta(days=365)
+
+
+def _on_first_lock(monkeypatch, action):
+    """Run `action()` once, just before the first writer-lock entry (the start of pass 2)."""
+    real = retention._locked
+    state = {"armed": True}
+
+    @contextmanager
+    def wrapper(path, timeout=retention.LOCK_TIMEOUT_SECONDS):
+        if state["armed"]:
+            state["armed"] = False
+            action()
+        with real(path, timeout):
+            yield
+
+    monkeypatch.setattr(retention, "_locked", wrapper)
+
+
+def test_interleaved_purge_between_passes_skips_and_keeps_the_appended_line(logs, monkeypatch):
+    """B ends pass 1, A purges fully and a writer appends L; B must not swap its stale temp."""
+    p = logs["CONVERSION_EVENTS_LOG"]
+    p.write_text(_line(400, event="old") + "".join(_line(1, event=f"keep{i}") for i in range(3)))
+    late = _line(0, event="late", pad="x" * 2000)
+
+    def intruder():
+        retention._prune_unlocked(p, CUTOFF)  # A: bypasses the purge lock
+        retention.locked_append(p, late)
+
+    _on_first_lock(monkeypatch, intruder)
+    res = retention._prune_unlocked(p, CUTOFF)  # B
+    assert res["skipped"] == "changed"
+    assert [json.loads(x)["event"] for x in _read(p)] == ["keep0", "keep1", "keep2", "late"]
+    assert not list(p.parent.glob("*.tmp"))
+
+
+def test_truncation_between_passes_skips_and_file_stays_empty(logs, monkeypatch):
+    p = logs["CONVERSION_EVENTS_LOG"]
+    p.write_text(_line(400, event="old") + _line(1, event="keep"))
+
+    def truncate():
+        with open(p, "w"):
+            pass
+
+    _on_first_lock(monkeypatch, truncate)
+    res = retention._prune_unlocked(p, CUTOFF)
+    assert res["skipped"] == "changed"
+    assert p.read_bytes() == b""
+    assert not list(p.parent.glob("*.tmp"))
+
+
+def test_second_purge_during_the_first_is_busy_and_touches_nothing(logs, monkeypatch):
+    p = logs["CONVERSION_EVENTS_LOG"]
+    p.write_text(_line(400, event="old") + _line(1, event="keep"))
+    seen = {}
+
+    def second():
+        before = (p.stat().st_ino, p.read_bytes())
+        seen["res"] = retention._prune_one(p, CUTOFF)
+        seen["unchanged"] = before == (p.stat().st_ino, p.read_bytes())
+
+    _on_first_lock(monkeypatch, second)
+    first = retention._prune_one(p, CUTOFF)
+    assert seen["res"] == {"removed": 0, "fields_erased": 0, "unreadable": 0, "skipped": "busy"}
+    assert seen["unchanged"]
+    assert first["removed"] == 1 and "skipped" not in first
+    assert [json.loads(x)["event"] for x in _read(p)] == ["keep"]
+
+
+def test_purge_lock_is_released_after_the_purge(logs):
+    p = logs["CONVERSION_EVENTS_LOG"]
+    p.write_text(_line(400, event="old"))
+    retention._prune_one(p, CUTOFF)
+    assert "skipped" not in retention._prune_one(p, CUTOFF)
+
+
+def test_line_without_readable_ts_loses_its_legacy_fields_and_is_counted(logs):
+    p = logs["FUNNEL_EVENTS_LOG"]
+    p.write_text(json.dumps({"event": "x", "ip": "203.0.113.9", "email_hash": "abc***"}) + "\n")
+    res = retention.prune_event_logs(NOW)["funnel_events"]
+    assert json.loads(p.read_text()) == {"event": "x"}
+    assert res["unreadable"] == 1 and res["fields_erased"] == 2
+
+
+def test_line_with_unparseable_ts_loses_its_ip(logs):
+    p = logs["FUNNEL_EVENTS_LOG"]
+    p.write_text(json.dumps({"ts": "garbage", "ip": "203.0.113.9"}) + "\n")
+    retention.prune_event_logs(NOW)
+    assert json.loads(p.read_text()) == {"ts": "garbage"}
+
+
+def test_partial_last_line_completed_at_lock_entry_comes_out_whole_once(logs, monkeypatch):
+    p = logs["FUNNEL_EVENTS_LOG"]
+    full = _line(400, event="old")
+    rest = _line(1, event="split", ip="203.0.113.9")
+    cut = 12
+    p.write_text(full + rest[:cut])
+
+    def finish():
+        with open(p, "a") as f:
+            f.write(rest[cut:])
+
+    _on_first_lock(monkeypatch, finish)
+    retention.prune_event_logs(NOW)
+    lines = _read(p)
+    assert len(lines) == 1
+    assert json.loads(lines[0]) == {"ts": json.loads(rest)["ts"], "event": "split"}
+
+
+def test_last_line_of_400_days_without_newline_is_dropped(logs):
+    p = logs["FUNNEL_EVENTS_LOG"]
+    p.write_text(_line(1, event="keep") + _line(400, event="old").rstrip("\n"))
+    retention.prune_event_logs(NOW)
+    assert [json.loads(x)["event"] for x in _read(p)] == ["keep"]
+
+
+def test_last_recent_line_without_newline_loses_its_ip(logs):
+    p = logs["FUNNEL_EVENTS_LOG"]
+    p.write_text(_line(1, event="a") + _line(1, event="b", ip="203.0.113.9").rstrip("\n"))
+    retention.prune_event_logs(NOW)
+    recs = [json.loads(x) for x in _read(p)]
+    assert [r["event"] for r in recs] == ["a", "b"]
+    assert "ip" not in recs[1]
+
+
+def test_ping_ip_hash_changes_with_the_salt(logs, monkeypatch):
+    monkeypatch.setenv("TL_METRICS_SALT", "salt-one")
+    first = _post_ping(monkeypatch, logs["MCP_SCAN_PINGS_LOG"])["ip_hash"]
+    logs["MCP_SCAN_PINGS_LOG"].unlink()  # _post_ping reads the first line
+    monkeypatch.setenv("TL_METRICS_SALT", "salt-two")
+    second = _post_ping(monkeypatch, logs["MCP_SCAN_PINGS_LOG"])["ip_hash"]
+    assert len(first) == len(second) == 32 and first != second
+
+
+def test_pass_2_waits_for_the_lock_and_leaves_the_file_untouched_meanwhile(logs, monkeypatch):
+    p = logs["FUNNEL_EVENTS_LOG"]
+    original = _line(400, event="old") + _line(1, event="keep")
+    p.write_text(original)
+    real = retention._locked
+    reached = threading.Event()
+
+    @contextmanager
+    def wrapper(path, timeout=retention.LOCK_TIMEOUT_SECONDS):
+        reached.set()
+        with real(path, timeout):
+            yield
+
+    with real(p):  # the test holds the writer lock before the purge starts
+        monkeypatch.setattr(retention, "_locked", wrapper)
+        ino = p.stat().st_ino
+        t = threading.Thread(target=retention._prune_one, args=(p, CUTOFF))
+        t.start()
+        assert reached.wait(10)  # the purge is at pass 2 and blocked on the lock
+        assert (p.stat().st_ino, p.read_text()) == (ino, original)
+    t.join(10)
+    assert not t.is_alive()
+    assert [json.loads(x)["event"] for x in _read(p)] == ["keep"]
+
+
+def test_swap_fsyncs_the_directory(logs, monkeypatch):
+    p = logs["FUNNEL_EVENTS_LOG"]
+    p.write_text(_line(400, event="old") + _line(1, event="keep"))
+    seen = []
+    monkeypatch.setattr(retention, "_fsync_dir", seen.append)
+    retention.prune_event_logs(NOW)
+    assert seen == [p.parent]
+
+
+def test_source_is_closed_when_mkstemp_raises(logs, monkeypatch):
+    p = logs["FUNNEL_EVENTS_LOG"]
+    p.write_text(_line(400, event="old"))
+    opened = []
+    real_open = open
+
+    def tracking_open(*a, **k):
+        f = real_open(*a, **k)
+        opened.append(f)
+        return f
+
+    def boom(*_a, **_k):
+        raise OSError("no space")
+
+    monkeypatch.setattr(retention, "open", tracking_open, raising=False)
+    monkeypatch.setattr(retention.tempfile, "mkstemp", boom)
+    with pytest.raises(OSError, match="no space"):
+        retention._prune_one(p, CUTOFF)
+    assert opened and all(f.closed for f in opened)
+
+
+def test_stale_temp_files_are_removed_and_fresh_ones_kept(logs):
+    p = logs["FUNNEL_EVENTS_LOG"]
+    p.write_text(_line(1, event="keep"))
+    stale = p.parent / (p.name + ".abc123.tmp")
+    fresh = p.parent / (p.name + ".def456.tmp")
+    other = p.parent / "other.jsonl.zzz.tmp"
+    for f in (stale, fresh, other):
+        f.write_text("x")
+    old = time.time() - 2 * 86400
+    os.utime(stale, (old, old))
+    os.utime(other, (old, old))
+    retention.prune_event_logs(NOW)
+    assert not stale.exists()
+    assert fresh.exists() and other.exists()

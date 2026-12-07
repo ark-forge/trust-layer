@@ -20,7 +20,10 @@ Versions follow [Semantic Versioning](https://semver.org/).
   fields, and `email_hash` values in the old `<first characters of the address>***` format (MCP scan pings now use a
   32-character salted hash). The rewrite is atomic; it filters the file without the lock and holds the lock shared
   with every writer only to copy the lines appended meanwhile and swap the file (nothing is rewritten when there is
-  nothing to erase).
+  nothing to erase). Purges of one log exclude each other with a non-blocking `<log>.purge.lock` (a second
+  one returns `skipped: busy`); before the swap the purge checks the log is still the same file and was not
+  truncated, otherwise it drops its temp file and returns `skipped: changed`. A line without a readable `ts`
+  is kept but still loses its legacy fields, and `<log>.*.tmp` leftovers older than one day are deleted.
 
 ### Removed
 - `POST /v1/track/event` (no caller left since the site beacons were removed).
