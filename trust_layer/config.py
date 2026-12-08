@@ -412,7 +412,7 @@ def init_signer() -> None:
         _SIGNER, ARKFORGE_PUBLIC_KEY = signer, signer.public
         return
     try:
-        from .crypto import load_signing_key, get_public_key_b64url
+        from .crypto import get_public_key_b64url, load_signing_key
         cle = load_signing_key(SIGNING_KEY_PATH)
     except Exception as _e:
         raise RuntimeError(

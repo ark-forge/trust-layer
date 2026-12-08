@@ -1,26 +1,22 @@
 """End-to-end integration tests via FastAPI TestClient."""
 
-import asyncio
-import json
-from datetime import datetime, timezone
-from unittest.mock import patch, AsyncMock, MagicMock
+from datetime import UTC, datetime
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
 
+import trust_layer.rate_limit as _rl_mod  # for patched RATE_LIMITS_FILE at runtime
 from trust_layer.app import app
-from trust_layer.keys import create_api_key, update_overage_settings
-from trust_layer.credits import add_credits
 from trust_layer.config import (
-    PROOF_PRICE,
+    ENTERPRISE_MONTHLY_LIMIT,
+    ENTERPRISE_OVERAGE_PRICE,
     FREE_TIER_MONTHLY_LIMIT,
     PRO_MONTHLY_LIMIT,
-    ENTERPRISE_MONTHLY_LIMIT,
-    PLATFORM_MONTHLY_LIMIT,
     PRO_OVERAGE_PRICE,
-    ENTERPRISE_OVERAGE_PRICE,
 )
-import trust_layer.rate_limit as _rl_mod  # for patched RATE_LIMITS_FILE at runtime
+from trust_layer.credits import add_credits
+from trust_layer.keys import create_api_key, update_overage_settings
 from trust_layer.persistence import load_json, save_json
 
 
@@ -542,8 +538,8 @@ def _exhaust_monthly_quota(key, monthly_limit=5000):
     goes to the same tmp path that check_rate_limit reads from.
     """
     key_id = key[:16]
-    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    month = datetime.now(timezone.utc).strftime("%Y-%m")
+    today = datetime.now(UTC).strftime("%Y-%m-%d")
+    month = datetime.now(UTC).strftime("%Y-%m")
     rl_file = _rl_mod.RATE_LIMITS_FILE  # patched by conftest
     limits = load_json(rl_file, {})
     limits[key_id] = {
@@ -646,15 +642,15 @@ def test_free_tier_monthly_quota_429_via_http(client):
 
 def test_overage_cap_reached_429_via_http(client):
     """Overage cap reached → 429 overage_cap_reached via HTTP."""
-    from trust_layer.config import OVERAGE_CAP_MIN, _PRO_MONTHLY_LIMIT
+    from trust_layer.config import _PRO_MONTHLY_LIMIT, OVERAGE_CAP_MIN
     key = create_api_key("cus_integ_cap", "ref_cap", "cap@test.com", plan="pro")
     add_credits(key, 5.0, "pi_cap_integ")
     update_overage_settings(key, enabled=True, cap_eur=OVERAGE_CAP_MIN, overage_rate=PRO_OVERAGE_PRICE)
 
     # Pre-fill: quota exhausted (real Pro limit) + overage cap already hit
     key_id = key[:16]
-    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    month = datetime.now(timezone.utc).strftime("%Y-%m")
+    today = datetime.now(UTC).strftime("%Y-%m-%d")
+    month = datetime.now(UTC).strftime("%Y-%m")
     rl_file = _rl_mod.RATE_LIMITS_FILE
     limits = load_json(rl_file, {})
     limits[key_id] = {
