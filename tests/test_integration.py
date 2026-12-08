@@ -379,35 +379,6 @@ def test_setup_key_subscription_mode(client, monkeypatch):
     assert call_kwargs["metadata"]["product"] == "trust_layer_pro_subscription"
 
 
-def test_setup_scanner_uses_scanner_price(client, monkeypatch):
-    """Scanner product uses STRIPE_SCANNER_PRO_PRICE_ID, not Trust Layer Pro price."""
-    import trust_layer.app as app_mod
-    monkeypatch.setattr(app_mod, "STRIPE_TEST_KEY", "sk_test_fake")
-    monkeypatch.setattr(app_mod, "STRIPE_SCANNER_PRO_PRICE_ID_TEST", "price_test_scanner_pro")
-
-    mock_customer = MagicMock()
-    mock_customer.id = "cus_test_scanner"
-    mock_customer_list = MagicMock()
-    mock_customer_list.data = []
-    mock_session = MagicMock()
-    mock_session.url = "https://checkout.stripe.com/pay/cs_test_scanner"
-    mock_session.id = "cs_test_scanner"
-
-    with patch("stripe.Customer.list", return_value=mock_customer_list), \
-         patch("stripe.Customer.create", return_value=mock_customer), \
-         patch("stripe.checkout.Session.create", return_value=mock_session) as mock_create:
-        r = client.post("/v1/keys/setup", json={
-            "email": "scanner@test.com",
-            "product": "scanner",
-            "mode": "test",
-        })
-
-    assert r.status_code == 200
-    call_kwargs = mock_create.call_args.kwargs
-    assert call_kwargs["line_items"][0]["price"] == "price_test_scanner_pro"
-    assert call_kwargs["metadata"]["product"] == "scanner_pro_subscription"
-
-
 def test_setup_key_no_price_id_returns_500(client, monkeypatch):
     """Sans price_id configuré, retourne 500."""
     import trust_layer.app as app_mod
@@ -476,34 +447,34 @@ def test_webhook_pro_subscription_creates_key(client, monkeypatch):
 
 
 @pytest.mark.parametrize("product_tag", [
-    "scanner_pro_subscription",
+    "trust_layer_pro_subscription",
 ])
-def test_webhook_scanner_pro_subscription_creates_pro_key(client, monkeypatch, product_tag):
-    """scanner_pro_subscription must route to plan=pro (not free fallback)."""
+def test_webhook_pro_subscription_creates_pro_key(client, monkeypatch, product_tag):
+    """trust_layer_pro_subscription must route to plan=pro (not free fallback)."""
     import trust_layer.app as app_mod
     monkeypatch.setattr(app_mod, "STRIPE_WEBHOOK_SECRET_TEST", "whsec_test_fake")
 
     from trust_layer.credits import get_balance
 
     event_body = {
-        "id": "evt_test_scanner_pro_001",
+        "id": "evt_test_tl_pro_001",
         "type": "checkout.session.completed",
         "livemode": False,
         "data": {"object": {}},
     }
     inner_object = {
-        "customer": "cus_scanner_pro_test",
-        "customer_details": {"email": "scanner_pro@test.com"},
+        "customer": "cus_tl_pro_test",
+        "customer_details": {"email": "tl_pro@test.com"},
         "payment_intent": None,
-        "subscription": "sub_scanner_pro_001",
+        "subscription": "sub_tl_pro_001",
         "metadata": {
             "product": product_tag,
-            "email": "scanner_pro@test.com",
+            "email": "tl_pro@test.com",
             "plan": "pro",
         },
     }
     mock_event = MagicMock()
-    mock_event.id = "evt_test_scanner_pro_001"
+    mock_event.id = "evt_test_tl_pro_001"
     mock_event.type = "checkout.session.completed"
     mock_event.livemode = False
     mock_event.data.object.to_dict.return_value = inner_object
@@ -521,11 +492,11 @@ def test_webhook_scanner_pro_subscription_creates_pro_key(client, monkeypatch, p
 
     from trust_layer.keys import load_api_keys
     keys = load_api_keys()
-    scanner_key = next((k for k, v in keys.items() if v.get("email") == "scanner_pro@test.com"), None)
-    assert scanner_key is not None, f"{product_tag} did not create an API key"
-    assert keys[scanner_key]["plan"] == "pro", f"{product_tag} should create pro plan, got {keys[scanner_key].get('plan')}"
+    tl_pro_key = next((k for k, v in keys.items() if v.get("email") == "tl_pro@test.com"), None)
+    assert tl_pro_key is not None, f"{product_tag} did not create an API key"
+    assert keys[tl_pro_key]["plan"] == "pro", f"{product_tag} should create pro plan, got {keys[tl_pro_key].get('plan')}"
 
-    balance = get_balance(scanner_key)
+    balance = get_balance(tl_pro_key)
     assert balance == 0.0, f"Expected no credits (subscription model), got {balance}"
 
 

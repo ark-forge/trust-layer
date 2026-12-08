@@ -223,8 +223,6 @@ from .config import (  # noqa: E402
     STRIPE_PLATFORM_PRICE_ID_TEST,
     STRIPE_PRO_PRICE_ID,
     STRIPE_PRO_PRICE_ID_TEST,
-    STRIPE_SCANNER_PRO_PRICE_ID,
-    STRIPE_SCANNER_PRO_PRICE_ID_TEST,
     STRIPE_TEST_KEY,
     STRIPE_WEBHOOK_SECRET_LIVE,
     STRIPE_WEBHOOK_SECRET_TEST,
@@ -1160,6 +1158,20 @@ async def get_proof_tsr(proof_id: str, request: Request):
     )
 
 
+_SCANNER_REFUSAL = "Scanner Pro is no longer sold here: see https://mcp.arkforge.tech/en/pricing.html"
+
+
+def _scanner_product_refusal(body: dict):
+    """400 response when the body asks for the retired Scanner Pro product, else None.
+
+    Called before any rate-limit write, Stripe call, key creation or e-mail. Any other
+    unknown product keeps falling back to trust_layer.
+    """
+    if (body.get("product") or "").lower() == "scanner":
+        return _error_response("invalid_request", _SCANNER_REFUSAL, 400)
+    return None
+
+
 # --- POST /v1/keys/setup ---
 
 @app.post("/v1/keys/setup")
@@ -1185,6 +1197,9 @@ async def setup_key(request: Request):
         return _error_response("invalid_request", "Email address exceeds maximum allowed length", 400)
     if _looks_like_gibberish(local_part):
         return _error_response("invalid_request", "Please use a valid email address", 400)
+
+    if (refusal := _scanner_product_refusal(body)) is not None:
+        return refusal
 
     import time as _time
     client_ip = (
@@ -1241,9 +1256,7 @@ async def setup_key(request: Request):
     if plan not in ("pro", "enterprise", "platform"):
         plan = "pro"
 
-    product = (body.get("product") or "trust_layer").lower()
-    if product not in ("trust_layer", "scanner"):
-        product = "trust_layer"
+    product = "trust_layer"
 
     utm_source = (body.get("utm_source") or "")[:64]
     utm_medium = (body.get("utm_medium") or "")[:64]
@@ -1261,10 +1274,7 @@ async def setup_key(request: Request):
         price_monthly = 599.0
         proofs_per_month = 500000
     else:
-        if product == "scanner":
-            price_id = STRIPE_SCANNER_PRO_PRICE_ID_TEST if req_mode == "test" else STRIPE_SCANNER_PRO_PRICE_ID
-        else:
-            price_id = STRIPE_PRO_PRICE_ID_TEST if req_mode == "test" else STRIPE_PRO_PRICE_ID
+        price_id = STRIPE_PRO_PRICE_ID_TEST if req_mode == "test" else STRIPE_PRO_PRICE_ID
         plan_name = "pro"
         price_monthly = 29.0
         proofs_per_month = 5000
@@ -1307,10 +1317,7 @@ async def setup_key(request: Request):
         checkout_meta["source_type"] = visitor["source_type"]
         checkout_meta["client_ip_hash"] = _ip_id(client_ip)
 
-        if product == "scanner":
-            success_page = f"https://arkforge.tech/{lang}/scanner-pro-success.html?session_id={{CHECKOUT_SESSION_ID}}"
-            product_tag = f"scanner_{plan_name}_subscription"
-        elif plan_name == "platform":
+        if plan_name == "platform":
             success_page = f"https://arkforge.tech/{lang}/tl-platform-success.html?session_id={{CHECKOUT_SESSION_ID}}"
             product_tag = f"trust_layer_{plan_name}_subscription"
         else:
@@ -1318,8 +1325,7 @@ async def setup_key(request: Request):
             product_tag = f"trust_layer_{plan_name}_subscription"
 
         checkout_meta["product"] = product_tag
-        # Le scanner a sa propre page tarifs ; pricing.html ne porte que le Trust Layer.
-        cancel_page, cancel_anchor = ("scanner-pricing.html", "") if product == "scanner" else ("pricing.html", "#trust")
+        cancel_page, cancel_anchor = "pricing.html", "#trust"
         session = stripe.checkout.Session.create(
             mode="subscription",
             payment_method_types=["card", "link"],
@@ -1521,6 +1527,9 @@ async def create_trial(request: Request):
     if _looks_like_gibberish(local_part):
         return _error_response("invalid_request", "Please use a valid email address", 400)
 
+    if (refusal := _scanner_product_refusal(body)) is not None:
+        return refusal
+
     import time as _time
     client_ip = (
         request.headers.get("x-real-ip")
@@ -1564,19 +1573,11 @@ async def create_trial(request: Request):
     if lang not in ("en", "fr"):
         lang = "en"
 
-    product = (body.get("product") or "trust_layer").lower()
-    if product not in ("trust_layer", "scanner"):
-        product = "trust_layer"
-    if product == "scanner":
-        product_tag = "scanner_pro_subscription"
-        success_html = "scanner-pro-success.html"
-        pricing_page, cancel_anchor = "scanner-pricing.html", ""
-        trial_price_id = STRIPE_SCANNER_PRO_PRICE_ID_TEST if req_mode == "test" else STRIPE_SCANNER_PRO_PRICE_ID
-    else:
-        product_tag = "trust_layer_pro_subscription"
-        success_html = "tl-pro-success.html"
-        pricing_page, cancel_anchor = "pricing.html", "#trust"
-        trial_price_id = STRIPE_PRO_PRICE_ID_TEST if req_mode == "test" else STRIPE_PRO_PRICE_ID
+    product = "trust_layer"
+    product_tag = "trust_layer_pro_subscription"
+    success_html = "tl-pro-success.html"
+    pricing_page, cancel_anchor = "pricing.html", "#trust"
+    trial_price_id = STRIPE_PRO_PRICE_ID_TEST if req_mode == "test" else STRIPE_PRO_PRICE_ID
 
     if not trial_price_id:
         logger.error("TRIAL_PRICING_MISCONFIGURED: product=%s mode=%s — Stripe price ID is empty", product, req_mode)
@@ -2591,7 +2592,7 @@ def _mark_webhook_processed(event_id: str, *, event_type: str = "", session_id: 
 # --- POST /v1/webhooks/stripe ---
 
 # metadata.product prefixes of the checkout sessions this service creates (subscription checkouts).
-_OWN_CHECKOUT_PRODUCTS = ("trust_layer_", "scanner_")
+_OWN_CHECKOUT_PRODUCTS = ("trust_layer_",)
 
 @app.post("/v1/webhooks/stripe")
 async def stripe_webhook(request: Request):
@@ -2632,7 +2633,8 @@ async def stripe_webhook(request: Request):
     logger.info("Stripe webhook: %s (test=%s)", event_type, is_test)
 
     # The Stripe account is shared with other products and this endpoint receives every checkout session
-    # of the account. Act only on sessions created here: all of them carry a trust_layer_/scanner_ product.
+    # of the account. Act only on sessions created here: all of them carry a trust_layer_ product
+    # (scanner_* sessions, retired, are acknowledged and ignored like any foreign session).
     if event_type.startswith("checkout.session.") and not (
         (data.get("metadata") or {}).get("product", "").startswith(_OWN_CHECKOUT_PRODUCTS)
     ):
@@ -2655,6 +2657,13 @@ async def stripe_webhook(request: Request):
 def _process_stripe_event(event_type: str, data: dict, is_test: bool, event_id: str):
     """Process a single Stripe webhook event. Extracted for global error handling."""
     if event_type == "checkout.session.completed":
+        metadata = data.get("metadata", {})
+        product = metadata.get("product", "")
+        if not product.startswith(_OWN_CHECKOUT_PRODUCTS):
+            # Direct callers get the same filter as the webhook endpoint: no key for a foreign
+            # (or retired scanner_*) session.
+            logger.info("Checkout session %s not created by the Trust Layer: ignored", data.get("id", ""))
+            return
         customer_id = data.get("customer", "")
         customer_email = (
             data.get("customer_details", {}).get("email", "")
@@ -2669,12 +2678,10 @@ def _process_stripe_event(event_type: str, data: dict, is_test: bool, event_id: 
                 pass
         payment_intent_id = data.get("payment_intent", "")
         subscription_id = data.get("subscription", "")
-        metadata = data.get("metadata", {})
         ref_id = subscription_id or payment_intent_id or customer_id
-        product = metadata.get("product", "")
 
         if customer_id or customer_email:
-            if product in ("trust_layer_pro_subscription", "scanner_pro_subscription"):
+            if product == "trust_layer_pro_subscription":
                 api_key = create_api_key(customer_id, ref_id, customer_email, test_mode=is_test, plan="pro")
                 logger.info("Pro subscription activated for %s (sub=%s, product=%s)", customer_email, subscription_id, product)
             elif product == "trust_layer_enterprise_subscription":
@@ -2695,7 +2702,7 @@ def _process_stripe_event(event_type: str, data: dict, is_test: bool, event_id: 
                     logger.info("Deactivated %d trial key(s) for %s on upgrade (ref=%s)", n_deactivated, customer_email, trial_key_ref)
 
             try:
-                if product in ("trust_layer_pro_subscription", "scanner_pro_subscription", "trust_layer_enterprise_subscription", "trust_layer_platform_subscription"):
+                if product in ("trust_layer_pro_subscription", "trust_layer_enterprise_subscription", "trust_layer_platform_subscription"):
                     plan_label = metadata.get("plan", "pro")
                     send_welcome_email_pro(customer_email, api_key, plan_name=plan_label)
                 else:
@@ -2711,7 +2718,7 @@ def _process_stripe_event(event_type: str, data: dict, is_test: bool, event_id: 
                     _cel.write(json.dumps({
                         "ts": datetime.now(UTC).isoformat(),
                         "event": "checkout_completed",
-                        "product": product or "free",
+                        "product": product,
                         "email_hash": _email_hash(customer_email),
                         "subscription_id": subscription_id,
                         "test_mode": is_test,
@@ -2723,7 +2730,7 @@ def _process_stripe_event(event_type: str, data: dict, is_test: bool, event_id: 
                     _cel.write(json.dumps({
                         "ts": datetime.now(UTC).isoformat(),
                         "event": "signup_attributed",
-                        "plan": product.replace("trust_layer_", "").replace("scanner_", "").replace("_subscription", "") if product else "pro",
+                        "plan": product.replace("trust_layer_", "").replace("_subscription", ""),
                         "email_hash": _email_hash(customer_email),
                         "source": "stripe_checkout",
                         "utm_source": metadata.get("utm_source", ""),
@@ -2740,7 +2747,7 @@ def _process_stripe_event(event_type: str, data: dict, is_test: bool, event_id: 
                             "event": "trial_to_paid",
                             "trial_key_ref": trial_key_ref,
                             "email_hash": _email_hash(customer_email),
-                            "product": product or "free",
+                            "product": product,
                             "test_mode": is_test,
                             "utm_source": metadata.get("utm_source", ""),
                         }) + "\n")

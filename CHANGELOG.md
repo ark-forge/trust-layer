@@ -6,6 +6,22 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [1.15.1] — 2026-12-08
+
+### Removed
+- Scanner Pro is no longer sold by the API (it is sold on `https://mcp.arkforge.tech/en/pricing.html`).
+  `POST /v1/keys/setup` and `POST /v1/keys/trial` answer 400 `invalid_request` to `product=scanner`
+  (any case) before any rate-limit write, Stripe call, key creation or e-mail; any other unknown
+  `product` still falls back to `trust_layer`. The `STRIPE_SCANNER_PRO_PRICE_ID(_TEST)` settings are gone
+  (a value still present in the environment is ignored).
+- The Stripe webhook only acts on `trust_layer_*` checkout sessions: a `scanner_*` session is acknowledged
+  (200) and ignored, without key or e-mail.
+- The abandoned-checkout e-mail always links to `pricing.html`.
+
+Existing keys, the `trial` plan and the `mcp_trial_` prefix are unchanged.
+
+---
+
 ## [1.15.0] — 2026-12-07
 
 ### Changed

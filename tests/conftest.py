@@ -106,6 +106,14 @@ def _isolate_data(tmp_path, monkeypatch):
     import trust_layer.email_notify as email_mod
     monkeypatch.setattr(email_mod, "_send_email", lambda *a, **kw: None)
 
+    # send_admin_alert opens SMTP_SSL itself: no test may reach a mail server.
+    def _no_smtp(*args, **kwargs):
+        raise OSError("SMTP disabled in tests")
+    monkeypatch.setattr(email_mod.smtplib, "SMTP_SSL", _no_smtp)
+
+    # Paid plans default to on in tests; production sets the flag to false (routes answer 410).
+    monkeypatch.delenv("TL_PAID_PLANS_ENABLED", raising=False)
+
     # --- Feature routers: assess + compliance ---
     monkeypatch.setattr(cfg, "MCP_BASELINES_DIR", tmp_path / "data" / "mcp_baselines")
     monkeypatch.setattr(cfg, "ASSESSMENTS_DIR", tmp_path / "data" / "assessments")

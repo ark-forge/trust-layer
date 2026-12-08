@@ -1,7 +1,6 @@
-"""Les retours de checkout et d'essai pointent sur la page tarifs du bon produit.
+"""Checkout and trial return links point to the Trust Layer pricing page (pricing.html#trust).
 
-Le scanner a sa propre page (/{lang}/scanner-pricing.html) ; /{lang}/pricing.html
-ne porte plus que le Trust Layer.
+Scanner Pro is no longer sold here; its cases are in test_scanner_api_removed.py.
 """
 
 from unittest.mock import MagicMock, patch
@@ -18,7 +17,6 @@ def stripe_live(monkeypatch):
     monkeypatch.setattr(app_mod, "_SETUP_RATE_EMAIL", {})
     monkeypatch.setattr(app_mod, "STRIPE_LIVE_KEY", "sk_live_fake")
     monkeypatch.setattr(app_mod, "STRIPE_PRO_PRICE_ID", "price_live_pro")
-    monkeypatch.setattr(app_mod, "STRIPE_SCANNER_PRO_PRICE_ID", "price_live_scanner")
 
 
 def _stripe_mocks():
@@ -62,12 +60,6 @@ def _trial(client, product, stripe_fails=False):
 
 
 class TestCheckoutCancel:
-    def test_scanner_cancel_returns_to_scanner_pricing(self, client, stripe_live):
-        url = _setup(client, "scanner")
-        assert url.startswith("https://arkforge.tech/en/scanner-pricing.html?")
-        assert "intent=pro" in url
-        assert "#" not in url
-
     def test_trust_layer_cancel_stays_on_pricing(self, client, stripe_live):
         url = _setup(client, "trust_layer")
         assert url.startswith("https://arkforge.tech/en/pricing.html?")
@@ -81,9 +73,10 @@ class TestAbandonedCheckoutEmail:
             email_notify.send_checkout_abandoned_email("buyer@company.com", **kwargs)
         return send.call_args.args[2]
 
-    def test_scanner_restart_link_is_scanner_pricing(self):
+    def test_checkout_abandoned_email_uses_pricing_page(self):
         body = self._body(plan="pro", lang="en", product="scanner_pro_subscription")
-        assert "https://arkforge.tech/en/scanner-pricing.html?intent=pro" in body
+        assert "https://arkforge.tech/en/pricing.html?intent=pro" in body
+        assert "scanner-pricing" not in body
 
     def test_trust_layer_restart_link_stays_on_pricing(self):
         body = self._body(plan="pro", lang="en", product="trust_layer_pro_subscription")
@@ -91,17 +84,6 @@ class TestAbandonedCheckoutEmail:
 
 
 class TestTrialLinks:
-    def test_scanner_trial_cancel_returns_to_scanner_pricing(self, client, stripe_live):
-        _, mock_checkout = _trial(client, "scanner")
-        url = mock_checkout.call_args.kwargs["cancel_url"]
-        assert url.startswith("https://arkforge.tech/fr/scanner-pricing.html?")
-        assert "#" not in url
-
-    def test_scanner_trial_fallback_upgrade_url_is_scanner_pricing(self, client, stripe_live):
-        data, _ = _trial(client, "scanner", stripe_fails=True)
-        assert data["upgrade_url"].startswith("https://arkforge.tech/fr/scanner-pricing.html?")
-        assert "#" not in data["upgrade_url"]
-
     def test_trust_layer_trial_fallback_upgrade_url_stays_on_pricing(self, client, stripe_live):
         data, _ = _trial(client, "trust_layer", stripe_fails=True)
         assert data["upgrade_url"].startswith("https://arkforge.tech/fr/pricing.html?")
