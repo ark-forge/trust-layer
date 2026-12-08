@@ -2657,6 +2657,13 @@ async def stripe_webhook(request: Request):
 def _process_stripe_event(event_type: str, data: dict, is_test: bool, event_id: str):
     """Process a single Stripe webhook event. Extracted for global error handling."""
     if event_type == "checkout.session.completed":
+        metadata = data.get("metadata", {})
+        product = metadata.get("product", "")
+        if not product.startswith(_OWN_CHECKOUT_PRODUCTS):
+            # Direct callers get the same filter as the webhook endpoint: no key for a foreign
+            # (or retired scanner_*) session.
+            logger.info("Checkout session %s not created by the Trust Layer: ignored", data.get("id", ""))
+            return
         customer_id = data.get("customer", "")
         customer_email = (
             data.get("customer_details", {}).get("email", "")
@@ -2671,15 +2678,7 @@ def _process_stripe_event(event_type: str, data: dict, is_test: bool, event_id: 
                 pass
         payment_intent_id = data.get("payment_intent", "")
         subscription_id = data.get("subscription", "")
-        metadata = data.get("metadata", {})
         ref_id = subscription_id or payment_intent_id or customer_id
-        product = metadata.get("product", "")
-
-        if not product.startswith(_OWN_CHECKOUT_PRODUCTS):
-            # Direct callers get the same filter as the webhook endpoint: no key for a foreign
-            # (or retired scanner_*) session.
-            logger.info("Checkout session %s not created by the Trust Layer: ignored", data.get("id", ""))
-            return
 
         if customer_id or customer_email:
             if product == "trust_layer_pro_subscription":
@@ -2719,7 +2718,7 @@ def _process_stripe_event(event_type: str, data: dict, is_test: bool, event_id: 
                     _cel.write(json.dumps({
                         "ts": datetime.now(UTC).isoformat(),
                         "event": "checkout_completed",
-                        "product": product or "free",
+                        "product": product,
                         "email_hash": _email_hash(customer_email),
                         "subscription_id": subscription_id,
                         "test_mode": is_test,
@@ -2731,7 +2730,7 @@ def _process_stripe_event(event_type: str, data: dict, is_test: bool, event_id: 
                     _cel.write(json.dumps({
                         "ts": datetime.now(UTC).isoformat(),
                         "event": "signup_attributed",
-                        "plan": product.replace("trust_layer_", "").replace("_subscription", "") if product else "pro",
+                        "plan": product.replace("trust_layer_", "").replace("_subscription", ""),
                         "email_hash": _email_hash(customer_email),
                         "source": "stripe_checkout",
                         "utm_source": metadata.get("utm_source", ""),
@@ -2748,7 +2747,7 @@ def _process_stripe_event(event_type: str, data: dict, is_test: bool, event_id: 
                             "event": "trial_to_paid",
                             "trial_key_ref": trial_key_ref,
                             "email_hash": _email_hash(customer_email),
-                            "product": product or "free",
+                            "product": product,
                             "test_mode": is_test,
                             "utm_source": metadata.get("utm_source", ""),
                         }) + "\n")

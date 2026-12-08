@@ -15,7 +15,7 @@ Versions follow [Semantic Versioning](https://semver.org/).
   `product` still falls back to `trust_layer`. The `STRIPE_SCANNER_PRO_PRICE_ID(_TEST)` settings are gone
   (a value still present in the environment is ignored).
 - The Stripe webhook only acts on `trust_layer_*` checkout sessions: a `scanner_*` session is acknowledged
-  (200) and ignored, without key or e-mail, and `_process_stripe_event` applies the same filter when called directly.
+  (200) and ignored, without key or e-mail.
 - The abandoned-checkout e-mail always links to `pricing.html`.
 
 Existing keys, the `trial` plan and the `mcp_trial_` prefix are unchanged.

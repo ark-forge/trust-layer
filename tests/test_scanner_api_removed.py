@@ -156,3 +156,24 @@ def test_process_stripe_event_direct_ignores_scanner_session(client):
     assert _keys_of("scanner_pro@test.com") == []
     m_free.assert_not_called()
     m_pro.assert_not_called()
+
+
+def test_trial_scanner_refusal_does_not_consume_rate_limit(client, stripe_test_mode):
+    import trust_layer.app as app_mod
+    for _ in range(5):
+        r = client.post("/v1/keys/trial", json={
+            "email": "trialist@company.com", "product": "scanner",
+        }, headers=HEADERS)
+        assert r.status_code == 400
+    assert app_mod._SETUP_RATE == {}
+    assert app_mod._SETUP_RATE_EMAIL == {}
+
+
+def test_process_stripe_event_ignores_scanner_session_before_any_stripe_call(client):
+    import trust_layer.app as app_mod
+    session = _scanner_session()
+    session["customer_details"] = {}
+    del session["metadata"]["email"]
+    with patch("stripe.Customer.retrieve") as m_retrieve:
+        app_mod._process_stripe_event("checkout.session.completed", session, True, "evt_direct_002")
+    m_retrieve.assert_not_called()

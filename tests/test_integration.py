@@ -457,24 +457,24 @@ def test_webhook_pro_subscription_creates_pro_key(client, monkeypatch, product_t
     from trust_layer.credits import get_balance
 
     event_body = {
-        "id": "evt_test_scanner_pro_001",
+        "id": "evt_test_tl_pro_001",
         "type": "checkout.session.completed",
         "livemode": False,
         "data": {"object": {}},
     }
     inner_object = {
-        "customer": "cus_scanner_pro_test",
-        "customer_details": {"email": "scanner_pro@test.com"},
+        "customer": "cus_tl_pro_test",
+        "customer_details": {"email": "tl_pro@test.com"},
         "payment_intent": None,
-        "subscription": "sub_scanner_pro_001",
+        "subscription": "sub_tl_pro_001",
         "metadata": {
             "product": product_tag,
-            "email": "scanner_pro@test.com",
+            "email": "tl_pro@test.com",
             "plan": "pro",
         },
     }
     mock_event = MagicMock()
-    mock_event.id = "evt_test_scanner_pro_001"
+    mock_event.id = "evt_test_tl_pro_001"
     mock_event.type = "checkout.session.completed"
     mock_event.livemode = False
     mock_event.data.object.to_dict.return_value = inner_object
@@ -492,11 +492,11 @@ def test_webhook_pro_subscription_creates_pro_key(client, monkeypatch, product_t
 
     from trust_layer.keys import load_api_keys
     keys = load_api_keys()
-    scanner_key = next((k for k, v in keys.items() if v.get("email") == "scanner_pro@test.com"), None)
-    assert scanner_key is not None, f"{product_tag} did not create an API key"
-    assert keys[scanner_key]["plan"] == "pro", f"{product_tag} should create pro plan, got {keys[scanner_key].get('plan')}"
+    tl_pro_key = next((k for k, v in keys.items() if v.get("email") == "tl_pro@test.com"), None)
+    assert tl_pro_key is not None, f"{product_tag} did not create an API key"
+    assert keys[tl_pro_key]["plan"] == "pro", f"{product_tag} should create pro plan, got {keys[tl_pro_key].get('plan')}"
 
-    balance = get_balance(scanner_key)
+    balance = get_balance(tl_pro_key)
     assert balance == 0.0, f"Expected no credits (subscription model), got {balance}"
 
 
